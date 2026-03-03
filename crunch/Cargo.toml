@@ -1,0 +1,15 @@
+[package]
+name = "crunch"
+version = "0.1.0"
+edition = "2021"
+
+# crunch is the coordinator: assigns map/reduce tasks to workers
+[[bin]]
+name = "crunch"
+path = "src/main.rs"
+
+[dependencies]
+common = { workspace = true }
+tokio = { workspace = true }
+serde_json = { workspace = true }
+uuid = { workspace = true }

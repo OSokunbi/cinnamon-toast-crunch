@@ -1,0 +1,15 @@
+[package]
+name = "toast"
+version = "0.1.0"
+edition = "2021"
+
+# toast is the worker library — users call toast::run() with their own map/reduce fns
+[lib]
+name = "toast"
+path = "src/lib.rs"
+
+[dependencies]
+common = { workspace = true }
+tokio = { workspace = true }
+serde_json = { workspace = true }
+uuid = { workspace = true }
