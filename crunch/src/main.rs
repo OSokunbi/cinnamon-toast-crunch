@@ -1,3 +1,4 @@
+use argh::FromArgs;
 use common::{CoordinatorResponse, Task, TaskKind, TaskStatus, WorkerRequest};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -147,24 +148,36 @@ async fn handle_conn(stream: TcpStream, coordinator: Arc<Mutex<Coordinator>>) {
     }
 }
 
+/// cinnamon coordinator — assigns map/reduce tasks to workers
+#[derive(FromArgs)]
+struct Args {
+    /// address to listen on (e.g. 0.0.0.0:7878)
+    #[argh(option)]
+    addr: String,
+    /// number of reduce buckets
+    #[argh(option)]
+    n_reduce: usize,
+    /// task timeout in seconds
+    #[argh(option)]
+    timeout: u64,
+    /// input files to process
+    #[argh(positional)]
+    files: Vec<String>,
+}
+
 #[tokio::main]
 async fn main() {
-    let args: Vec<String> = std::env::args().collect();
-    // crunch <n_reduce> <addr> <timeout_secs> <file1> <file2> ...
-    let n_reduce: usize = args[1].parse().expect("first arg must be n_reduce");
-    let addr = args[2].as_str();
-    let timeout: u64 = args[3].parse().unwrap();
-    let file_paths = &args[4..];
+    let args: Args = argh::from_env();
 
     let mut input_files = Vec::new();
-    for path in file_paths {
+    for path in &args.files {
         let contents = tokio::fs::read_to_string(path)
             .await
             .unwrap_or_else(|_| panic!("could not read file: {}", path));
         input_files.push((path.clone(), contents));
     }
 
-    let coordinator = Arc::new(Mutex::new(Coordinator::new(input_files, n_reduce, timeout)));
+    let coordinator = Arc::new(Mutex::new(Coordinator::new(input_files, args.n_reduce, args.timeout)));
 
     let coordinator_timeout = Arc::clone(&coordinator);
     tokio::spawn(async move {
@@ -174,8 +187,8 @@ async fn main() {
         }
     });
 
-    let listener = TcpListener::bind(addr).await.unwrap();
-    println!("crunch listening on {} (n_reduce={})", addr, n_reduce);
+    let listener = TcpListener::bind(&args.addr).await.unwrap();
+    println!("crunch listening on {} (n_reduce={})", &args.addr, args.n_reduce);
 
     loop {
         let (stream, _addr) = listener.accept().await.unwrap();
