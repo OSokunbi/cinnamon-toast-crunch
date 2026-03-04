@@ -1,11 +1,10 @@
 [package]
-name = "crunch"
+name = "cinnamon"
 version = "0.1.0"
 edition = "2021"
 
-# crunch is the coordinator: assigns map/reduce tasks to workers
 [[bin]]
-name = "crunch"
+name = "cinnamon"
 path = "src/main.rs"
 
 [dependencies]

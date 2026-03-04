@@ -2,16 +2,20 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use uuid::Uuid;
 
+/// Tasks sent from crunch to toast workers
 #[derive(Serialize, Deserialize, Clone)]
 pub enum TaskKind {
     Map {
         input_file: String,
         file_contents: String,
         n_reduce: usize,
+        mapper: String,
     },
     Reduce {
         bucket: usize,
         intermediate_data: Vec<(String, String)>,
+        output_dir: String,
+        reducer: String,
     },
 }
 
@@ -29,6 +33,7 @@ pub struct Task {
     pub status: TaskStatus,
 }
 
+/// Messages from toast workers to crunch
 #[derive(Serialize, Deserialize)]
 pub enum WorkerRequest {
     RequestTask {
@@ -43,6 +48,7 @@ pub enum WorkerRequest {
     },
 }
 
+/// Messages from crunch to toast workers
 #[derive(Serialize, Deserialize)]
 pub enum CoordinatorResponse {
     Task(Task),

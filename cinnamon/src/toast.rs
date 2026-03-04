@@ -1,4 +1,3 @@
-use argh::FromArgs;
 use common::{CoordinatorResponse, Task, TaskKind, TaskStatus, WorkerRequest};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -7,8 +6,38 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 use uuid::Uuid;
 
+fn split_into_chunks(filename: &str, contents: String, chunk_size: usize) -> Vec<(String, String)> {
+    if contents.len() <= chunk_size {
+        return vec![(filename.to_string(), contents)];
+    }
+
+    let mut chunks = Vec::new();
+    let mut current_chunk = String::new();
+    let mut chunk_num = 0;
+
+    for line in contents.lines() {
+        let line_with_newline = format!("{}\n", line);
+        if !current_chunk.is_empty() && current_chunk.len() + line_with_newline.len() > chunk_size {
+            chunks.push((format!("{}:chunk{}", filename, chunk_num), current_chunk));
+            current_chunk = String::new();
+            chunk_num += 1;
+        }
+        current_chunk.push_str(&line_with_newline);
+    }
+
+    if !current_chunk.is_empty() {
+        chunks.push((format!("{}:chunk{}", filename, chunk_num), current_chunk));
+    }
+
+    chunks
+}
+
 #[derive(PartialEq, Eq)]
-enum Phase { Map, Reduce, Done }
+enum Phase {
+    Map,
+    Reduce,
+    Done,
+}
 
 struct Coordinator {
     tasks: Vec<Task>,
@@ -17,15 +46,29 @@ struct Coordinator {
     n_reduce: usize,
     phase: Phase,
     task_timeout: Duration,
+    output_dir: String,
+    reducer: String,
 }
 
 impl Coordinator {
-    pub fn new(input_files: Vec<(String, String)>, n_reduce: usize, timeout: u64) -> Self {
+    pub fn new(
+        input_files: Vec<(String, String)>,
+        n_reduce: usize,
+        timeout: u64,
+        output_dir: String,
+        mapper: String,
+        reducer: String,
+    ) -> Self {
         let tasks = input_files
             .into_iter()
             .map(|(input_file, file_contents)| Task {
                 id: Uuid::new_v4(),
-                kind: TaskKind::Map { input_file, file_contents, n_reduce },
+                kind: TaskKind::Map {
+                    input_file,
+                    file_contents,
+                    n_reduce,
+                    mapper: mapper.clone(),
+                },
                 status: TaskStatus::Idle,
             })
             .collect();
@@ -36,6 +79,8 @@ impl Coordinator {
             n_reduce,
             phase: Phase::Map,
             task_timeout: Duration::from_secs(timeout),
+            output_dir,
+            reducer,
         }
     }
 
@@ -72,9 +117,10 @@ impl Coordinator {
         }
     }
 
-    pub fn reap_timed_out_tasks(&mut self) {
+    pub fn kill_timed_out(&mut self) {
         let now = Instant::now();
-        let timed_out: Vec<Uuid> = self.started_at
+        let timed_out: Vec<Uuid> = self
+            .started_at
             .iter()
             .filter(|(_, started)| now.duration_since(**started) > self.task_timeout)
             .map(|(id, _)| *id)
@@ -89,17 +135,22 @@ impl Coordinator {
     }
 
     pub fn advance_phase(&mut self) {
-        if self.phase == Phase::Map
-            && self.tasks.iter().all(|t| t.status == TaskStatus::Completed)
-        {
+        if self.phase == Phase::Map && self.tasks.iter().all(|t| t.status == TaskStatus::Completed) {
             self.phase = Phase::Reduce;
             self.tasks = (0..self.n_reduce)
                 .filter_map(|bucket| {
                     let data = self.intermediate_data.remove(&bucket).unwrap_or_default();
-                    if data.is_empty() { return None; }
+                    if data.is_empty() {
+                        return None;
+                    }
                     Some(Task {
                         id: Uuid::new_v4(),
-                        kind: TaskKind::Reduce { bucket, intermediate_data: data },
+                        kind: TaskKind::Reduce {
+                            bucket,
+                            intermediate_data: data,
+                            output_dir: self.output_dir.clone(),
+                            reducer: self.reducer.clone(),
+                        },
                         status: TaskStatus::Idle,
                     })
                 })
@@ -131,7 +182,10 @@ async fn handle_conn(stream: TcpStream, coordinator: Arc<Mutex<Coordinator>>) {
             let mut coord = coordinator.lock().unwrap();
             match req {
                 WorkerRequest::RequestTask { .. } => coord.assign_task(),
-                WorkerRequest::ReportComplete { task_id, intermediate_data } => {
+                WorkerRequest::ReportComplete {
+                    task_id,
+                    intermediate_data,
+                } => {
                     coord.complete_task(task_id, intermediate_data);
                     CoordinatorResponse::Wait
                 }
@@ -148,47 +202,74 @@ async fn handle_conn(stream: TcpStream, coordinator: Arc<Mutex<Coordinator>>) {
     }
 }
 
-/// cinnamon coordinator — assigns map/reduce tasks to workers
-#[derive(FromArgs)]
-struct Args {
-    /// address to listen on (e.g. 0.0.0.0:7878)
-    #[argh(option)]
+pub async fn run(
     addr: String,
-    /// number of reduce buckets
-    #[argh(option)]
     n_reduce: usize,
-    /// task timeout in seconds
-    #[argh(option)]
     timeout: u64,
-    /// input files to process
-    #[argh(positional)]
+    output_dir: String,
+    mapper: String,
+    reducer: String,
+    chunk_size: Option<usize>,
     files: Vec<String>,
-}
-
-#[tokio::main]
-async fn main() {
-    let args: Args = argh::from_env();
-
+) {
     let mut input_files = Vec::new();
-    for path in &args.files {
-        let contents = tokio::fs::read_to_string(path)
+    for path in &files {
+        let meta = tokio::fs::metadata(path)
             .await
-            .unwrap_or_else(|_| panic!("could not read file: {}", path));
-        input_files.push((path.clone(), contents));
+            .unwrap_or_else(|_| panic!("could not stat: {}", path));
+        if meta.is_dir() {
+            let mut entries = tokio::fs::read_dir(path)
+                .await
+                .unwrap_or_else(|_| panic!("could not read directory: {}", path));
+            while let Some(entry) = entries.next_entry().await.unwrap() {
+                let p = entry.path();
+                if p.is_file() {
+                    let contents = tokio::fs::read_to_string(&p)
+                        .await
+                        .unwrap_or_else(|_| panic!("could not read file: {}", p.display()));
+                    let filename = p.display().to_string();
+                    if let Some(size) = chunk_size {
+                        input_files.extend(split_into_chunks(&filename, contents, size));
+                    } else {
+                        input_files.push((filename, contents));
+                    }
+                }
+            }
+        } else {
+            let contents = tokio::fs::read_to_string(path)
+                .await
+                .unwrap_or_else(|_| panic!("could not read file: {}", path));
+            if let Some(size) = chunk_size {
+                input_files.extend(split_into_chunks(path, contents, size));
+            } else {
+                input_files.push((path.clone(), contents));
+            }
+        }
     }
 
-    let coordinator = Arc::new(Mutex::new(Coordinator::new(input_files, args.n_reduce, args.timeout)));
+    let coordinator = Arc::new(Mutex::new(Coordinator::new(
+        input_files,
+        n_reduce,
+        timeout,
+        output_dir,
+        mapper,
+        reducer,
+    )));
 
     let coordinator_timeout = Arc::clone(&coordinator);
     tokio::spawn(async move {
         loop {
             tokio::time::sleep(Duration::from_secs(5)).await;
-            coordinator_timeout.lock().unwrap().reap_timed_out_tasks();
+            coordinator_timeout.lock().unwrap().kill_timed_out();
         }
     });
 
-    let listener = TcpListener::bind(&args.addr).await.unwrap();
-    println!("crunch listening on {} (n_reduce={})", &args.addr, args.n_reduce);
+    let num_tasks = coordinator.lock().unwrap().tasks.len();
+    let listener = TcpListener::bind(&addr).await.unwrap();
+    println!(
+        "coordinator listening on {} ({} map tasks, n_reduce={})",
+        &addr, num_tasks, n_reduce
+    );
 
     loop {
         let (stream, _addr) = listener.accept().await.unwrap();
